@@ -171,6 +171,11 @@ export function enterGoldenScore(fight) {
   return f;
 }
 
+// Competition systems follow JBN BondsVademecum 4.03 (13.01.2026):
+//   art. 22 — pool system for 2 to 5 competitors (2 = best of three),
+//   art. 23 — double elimination for more than 5,
+//   art. 21 — computer draw; art. 23.5 — club-mates spread across the tree.
+
 function nextPowerOf2(n) {
   let p = 1;
   while (p < n) p *= 2;
@@ -178,6 +183,7 @@ function nextPowerOf2(n) {
 }
 
 function createEmptyFight(categoryId, tatami, round, roundName, matchIndex, fightDurationMs) {
+  const durationMs = fightDurationMs || 240000;
   return {
     id: uuidv4(),
     categoryId,
@@ -185,6 +191,7 @@ function createEmptyFight(categoryId, tatami, round, roundName, matchIndex, figh
     round,
     roundName,
     matchIndex,
+    durationMs,
     whiteId: null,
     blueId: null,
     status: 'pending',
@@ -198,8 +205,8 @@ function createEmptyFight(categoryId, tatami, round, roundName, matchIndex, figh
       clock: {
         running: false,
         runningAt: null,
-        remainingMs: fightDurationMs || 240000,
-        storedRemainingMs: fightDurationMs || 240000,
+        remainingMs: durationMs,
+        storedRemainingMs: durationMs,
         goldenScore: false,
         storedElapsedGs: 0,
         elapsedGs: 0
@@ -209,7 +216,8 @@ function createEmptyFight(categoryId, tatami, round, roundName, matchIndex, figh
   };
 }
 
-export function generateDraw(category, competitors) {
+// `random` is injectable so tests can check many draws reproducibly.
+export function generateDraw(category, competitors, random = Math.random) {
   const fightDurationMs = category.fightDurationMs || 240000;
   const tatami  = category.tatami  || 1;
   const tatami2 = category.tatami2 || null;
@@ -217,12 +225,12 @@ export function generateDraw(category, competitors) {
   if (category.format === 'roundrobin') {
     return generateRoundRobin(category, competitors, fightDurationMs, tatami, tatami2);
   } else if (category.format === 'doubleelim') {
-    return generateDoubleElim(category, competitors, fightDurationMs, tatami);
+    return generateDoubleElim(category, competitors, fightDurationMs, tatami, random);
   } else {
     if (competitors.length <= 5) {
       return generateRoundRobin(category, competitors, fightDurationMs, tatami, tatami2);
     } else {
-      return generateDoubleElim(category, competitors, fightDurationMs, tatami);
+      return generateDoubleElim(category, competitors, fightDurationMs, tatami, random);
     }
   }
 }
@@ -265,17 +273,14 @@ function generateRoundRobin(category, competitors, fightDurationMs, tatami, tata
     categoryId: category.id,
     format: 'roundrobin',
     competitorIds: competitors.map(c => c.id),
-    standings: competitors.map(c => ({
-      competitorId: c.id,
-      wins: 0,
-      losses: 0,
-      points: 0,
-      ipponsScored: 0,
-      ipponsConc: 0
-    }))
+    standings: competitors.map(c => emptyStanding(c.id))
   };
 
-  const schedule = buildRoundRobinSchedule(competitors.length);
+  // Art. 22.2: two competitors fight a best of three. The third contest is only
+  // needed at one win each; advanceFight skips it otherwise.
+  const schedule = competitors.length === 2
+    ? [0, 1, 2].map(() => ({ pairs: [[0, 1]] }))
+    : buildRoundRobinSchedule(competitors.length);
   let matchIndex = 0;
   schedule.forEach(({ pairs }, roundIndex) => {
     pairs.forEach(([i, j], pairIndex) => {
@@ -293,156 +298,153 @@ function generateRoundRobin(category, competitors, fightDurationMs, tatami, tata
   return { pools: [pool], fights };
 }
 
-function generateDoubleElim(category, competitors, fightDurationMs, tatami) {
+function shuffle(list, random) {
+  const a = [...list];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// Bit-reversal order of 0..count-1 (count a power of 2): 0, 4, 2, 6, 1, 5, 3, 7 for 8.
+// Consecutive entries land in opposite halves, then opposite quarters, and so on.
+function spreadOrder(count) {
+  const bits = Math.log2(count);
+  return Array.from({ length: count }, (_, i) => {
+    let r = 0;
+    for (let b = 0; b < bits; b++) if (i & (1 << b)) r |= 1 << (bits - 1 - b);
+    return r;
+  });
+}
+
+// Art. 21.1 / 23.5: random draw with club-mates as far apart as possible. Byes are
+// spread the same way. Returns one { white, blue } pair per first-round fight.
+function drawFirstRound(competitors, bracketSize, random) {
+  const fightCount = bracketSize / 2;
+  const byeCount = bracketSize - competitors.length; // always < fightCount
+  const order = spreadOrder(fightCount);
+  const byeFights = new Set(order.slice(0, byeCount));
+  const slots = [
+    ...order.map(i => [i, 'white']),
+    ...order.filter(i => !byeFights.has(i)).map(i => [i, 'blue'])
+  ];
+
+  // Largest club first, so it gets the widest spread; competitors without a club
+  // are each their own group.
+  const groups = new Map();
+  for (const c of shuffle(competitors, random)) {
+    const key = c.club ? `club:${c.club.trim().toLowerCase()}` : `solo:${c.id}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  }
+  const ordered = [...groups.values()].sort((a, b) => b.length - a.length).flat();
+
+  const pairs = Array.from({ length: fightCount }, () => ({ white: null, blue: null }));
+  ordered.forEach((c, k) => {
+    const [i, side] = slots[k];
+    pairs[i][side] = c;
+  });
+  return pairs;
+}
+
+// Art. 23 (see the diagram there): the winner bracket produces the final for 1st and
+// 2nd. Every loser drops into the loser bracket, which fights "for at most third
+// place" and ends in two bronze contests — two shared third places (art. 24). The
+// semi-final losers cross over to the opposite half, so they do not meet someone
+// they already fought.
+function generateDoubleElim(category, competitors, fightDurationMs, tatami, random) {
   const fights = [];
-  const n = competitors.length;
-  const bracketSize = nextPowerOf2(n);
-  const byeCount = bracketSize - n;
-
-  // Preserve registration order. Standard seeded bracket placement (1v8, 2v7, etc.) is not implemented.
-  const seeded = [...competitors];
-
-  // Winner bracket: R1 has bracketSize/2 slots
-  // We store bracket slots as arrays
-  const wbR1Fights = [];
+  const bracketSize = nextPowerOf2(competitors.length);
   let matchIndex = 0;
 
-  for (let i = 0; i < bracketSize / 2; i++) {
-    const topSeed = seeded[i * 2] || null;
-    const botSeed = seeded[i * 2 + 1] || null;
-
-    const fight = createEmptyFight(category.id, tatami, 1, 'WB-R1', matchIndex, fightDurationMs);
-    fight.bracketType = 'winner';
-    fight.bracketRound = 1;
-    fight.bracketSlot = i;
-
-    if (!topSeed || !botSeed) {
-      // Bye
-      fight.isBye = true;
-      fight.whiteId = topSeed ? topSeed.id : null;
-      fight.blueId = botSeed ? botSeed.id : null;
-      fight.status = 'bye';
-      fight.score.winner = topSeed ? 'white' : 'blue';
-      fight.score.method = 'bye';
-      fight.winnerId = topSeed ? topSeed.id : null;
-    } else {
-      fight.whiteId = topSeed.id;
-      fight.blueId = botSeed.id;
-    }
-    wbR1Fights.push(fight);
+  const newFight = (bracketType, round, roundName, slot) => {
+    const fight = createEmptyFight(category.id, tatami, round, roundName, matchIndex++, fightDurationMs);
+    fight.bracketType = bracketType;
+    fight.bracketRound = round;
+    fight.bracketSlot = slot;
     fights.push(fight);
-    matchIndex++;
-  }
+    return fight;
+  };
 
-  // Build winner bracket subsequent rounds
-  let prevRoundFights = wbR1Fights;
-  let wbRound = 2;
-  const wbRounds = [wbR1Fights];
-
-  while (prevRoundFights.length > 1) {
-    const nextRoundFights = [];
-    for (let i = 0; i < prevRoundFights.length / 2; i++) {
-      const fight = createEmptyFight(category.id, tatami, wbRound, `WB-R${wbRound}`, matchIndex, fightDurationMs);
-      fight.bracketType = 'winner';
-      fight.bracketRound = wbRound;
-      fight.bracketSlot = i;
-      fight.prevFight1Id = prevRoundFights[i * 2].id;
-      fight.prevFight2Id = prevRoundFights[i * 2 + 1].id;
-      nextRoundFights.push(fight);
-      fights.push(fight);
-      matchIndex++;
+  // Winner bracket, first round
+  const wbR1Fights = drawFirstRound(competitors, bracketSize, random).map(({ white, blue }, i) => {
+    const fight = newFight('winner', 1, 'WB-R1', i);
+    fight.whiteId = white ? white.id : null;
+    fight.blueId = blue ? blue.id : null;
+    if (!white || !blue) {
+      fight.isBye = true;
+      fight.status = 'bye';
+      fight.score.winner = white ? 'white' : 'blue';
+      fight.score.method = 'bye';
     }
-    prevRoundFights = nextRoundFights;
-    wbRounds.push(nextRoundFights);
-    wbRound++;
+    return fight;
+  });
+
+  // Winner bracket, later rounds
+  const wbRounds = [wbR1Fights];
+  for (let round = 2; wbRounds[wbRounds.length - 1].length > 1; round++) {
+    const prev = wbRounds[wbRounds.length - 1];
+    const next = [];
+    for (let i = 0; i < prev.length / 2; i++) {
+      const fight = newFight('winner', round, `WB-R${round}`, i);
+      fight.prevFight1Id = prev[i * 2].id;
+      fight.prevFight2Id = prev[i * 2 + 1].id;
+      next.push(fight);
+    }
+    wbRounds.push(next);
   }
 
-  const wbFinal = prevRoundFights[0];
-
-  // Loser bracket
-  // LB R1: losers from WB R1 (bracketSize/4 fights if bracketSize > 2)
-  const lbRounds = [];
-  let lbRound = 1;
-  let lbPrevFights = [];
-
-  if (wbR1Fights.length > 1) {
-    const lbR1Fights = [];
+  // Loser bracket. Losers of every winner round except the final drop in; the
+  // final's loser is second. After the semi-final losers drop in, the two
+  // remaining contests are the bronze contests, so there is no reduction after them.
+  const lastDropRound = wbRounds.length - 2; // index of the semi-final round
+  if (lastDropRound >= 0) {
+    let lbRound = 1;
+    let lbPrev = [];
     for (let i = 0; i < wbR1Fights.length / 2; i++) {
-      const fight = createEmptyFight(category.id, tatami, lbRound, `LB-R${lbRound}`, matchIndex, fightDurationMs);
-      fight.bracketType = 'loser';
-      fight.bracketRound = lbRound;
-      fight.bracketSlot = i;
+      const fight = newFight('loser', lbRound, `LB-R${lbRound}`, i);
       fight.loserOf1 = wbR1Fights[i * 2].id;
       fight.loserOf2 = wbR1Fights[i * 2 + 1].id;
-      lbR1Fights.push(fight);
-      fights.push(fight);
-      matchIndex++;
+      lbPrev.push(fight);
     }
-    lbRounds.push(lbR1Fights);
-    lbPrevFights = lbR1Fights;
     lbRound++;
 
-    // Each WB round (after R1) generates two LB rounds:
-    //   "combined" round — LB survivors face losers dropping in from that WB round (count stays the same)
-    //   "reduced"  round — combined winners pair off, halving the field
-    // This continues until one LB survivor remains to face the WB finalist in the Grand Final.
-    for (let wbIdx = 1; wbIdx < wbRounds.length - 1; wbIdx++) {
-      const wbDropIns = wbRounds[wbIdx];
-      const combinedFights = [];
-
-      // Combined round: LB survivor (prevLbFightId) vs incoming WB loser (loserOf)
-      for (let i = 0; i < lbPrevFights.length; i++) {
-        const fight = createEmptyFight(category.id, tatami, lbRound, `LB-R${lbRound}`, matchIndex, fightDurationMs);
-        fight.bracketType = 'loser';
-        fight.bracketRound = lbRound;
-        fight.bracketSlot = i;
-        fight.prevLbFightId = lbPrevFights[i].id;
-        fight.loserOf = wbDropIns[i] ? wbDropIns[i].id : null;
-        combinedFights.push(fight);
-        fights.push(fight);
-        matchIndex++;
-      }
-      lbRounds.push(combinedFights);
-      lbPrevFights = combinedFights;
+    for (let wbIdx = 1; wbIdx <= lastDropRound; wbIdx++) {
+      // Combined round: LB survivor vs a loser dropping in from the opposite half.
+      const dropIns = wbRounds[wbIdx];
+      const combined = lbPrev.map((prevFight, i) => {
+        const fight = newFight('loser', lbRound, `LB-R${lbRound}`, i);
+        fight.prevLbFightId = prevFight.id;
+        fight.loserOf = dropIns[dropIns.length - 1 - i].id;
+        return fight;
+      });
+      lbPrev = combined;
       lbRound++;
 
-      // Reduced round: pair up combined winners (skip if already down to 1)
-      if (lbPrevFights.length > 1) {
-        const reducedFights = [];
-        for (let i = 0; i < lbPrevFights.length / 2; i++) {
-          const fight = createEmptyFight(category.id, tatami, lbRound, `LB-R${lbRound}`, matchIndex, fightDurationMs);
-          fight.bracketType = 'loser';
-          fight.bracketRound = lbRound;
-          fight.bracketSlot = i;
-          fight.prevFight1Id = lbPrevFights[i * 2].id;
-          fight.prevFight2Id = lbPrevFights[i * 2 + 1].id;
-          reducedFights.push(fight);
-          fights.push(fight);
-          matchIndex++;
-        }
-        lbRounds.push(reducedFights);
-        lbPrevFights = reducedFights;
-        lbRound++;
+      if (wbIdx === lastDropRound) break; // these were the bronze contests
+
+      // Reduced round: combined winners pair off.
+      const reduced = [];
+      for (let i = 0; i < lbPrev.length / 2; i++) {
+        const fight = newFight('loser', lbRound, `LB-R${lbRound}`, i);
+        fight.prevFight1Id = lbPrev[i * 2].id;
+        fight.prevFight2Id = lbPrev[i * 2 + 1].id;
+        reduced.push(fight);
       }
+      lbPrev = reduced;
+      lbRound++;
     }
   }
 
-  // Grand Final
-  const grandFinal = createEmptyFight(category.id, tatami, 99, 'Grand Final', matchIndex, fightDurationMs);
-  grandFinal.bracketType = 'grand-final';
-  grandFinal.bracketRound = 99;
-  grandFinal.bracketSlot = 0;
-  grandFinal.prevFight1Id = wbFinal.id;
-  grandFinal.prevFight2Id = lbPrevFights.length > 0 ? lbPrevFights[0].id : null;
-  grandFinal.roundName = 'Grand Final';
-  fights.push(grandFinal);
-
-  // Auto-resolve byes
-  for (const fight of fights) {
-    if (fight.isBye && fight.status === 'bye') {
+  // Move first-round bye winners on, then resolve whatever that leaves unplayable.
+  for (const fight of wbR1Fights) {
+    if (fight.status === 'bye') {
       fight.winnerId = fight.score.winner === 'white' ? fight.whiteId : fight.blueId;
+      placeResult(fight, fights);
     }
   }
+  settleBracket(fights);
 
   const pool = {
     id: uuidv4(),
@@ -455,58 +457,100 @@ function generateDoubleElim(category, competitors, fightDurationMs, tatami) {
   return { pools: [pool], fights };
 }
 
+// The fight that feeds each slot of `f`, and whether that slot takes its winner or loser.
+function slotSource(f, side) {
+  if (side === 'white') {
+    if (f.prevFight1Id) return { id: f.prevFight1Id, takes: 'winner' };
+    if (f.prevLbFightId) return { id: f.prevLbFightId, takes: 'winner' };
+    if (f.loserOf1) return { id: f.loserOf1, takes: 'loser' };
+  } else {
+    if (f.prevFight2Id) return { id: f.prevFight2Id, takes: 'winner' };
+    if (f.loserOf) return { id: f.loserOf, takes: 'loser' };
+    if (f.loserOf2) return { id: f.loserOf2, takes: 'loser' };
+  }
+  return null;
+}
+
+// An empty slot is dead when nobody can ever arrive in it: it has no feeding fight,
+// or it takes the loser of a bye, or the winner of a fight that was empty on both sides.
+function slotIsDead(f, side, byId) {
+  if (f[side === 'white' ? 'whiteId' : 'blueId']) return false;
+  const src = slotSource(f, side);
+  if (!src) return true;
+  const from = byId.get(src.id);
+  if (!from || from.status !== 'bye') return false;
+  return src.takes === 'loser' || !from.score.winner;
+}
+
+// Brackets with byes leave fights where one side can never be filled (or neither
+// can). Those are byes too: the present competitor goes through, or the fight is
+// void. Returns true when anything changed.
+function resolveByes(fights, byId) {
+  let changed = false;
+  for (const f of fights) {
+    if (f.status !== 'pending' || !f.bracketType) continue;
+    const whiteDead = slotIsDead(f, 'white', byId);
+    const blueDead = slotIsDead(f, 'blue', byId);
+    if (!(whiteDead && (blueDead || f.blueId)) && !(blueDead && f.whiteId)) continue;
+
+    f.isBye = true;
+    f.status = 'bye';
+    f.score = { ...f.score, method: 'bye', winner: whiteDead && blueDead ? null : (whiteDead ? 'blue' : 'white') };
+    f.winnerId = f.score.winner ? (f.score.winner === 'white' ? f.whiteId : f.blueId) : null;
+    if (f.score.winner) placeResult(f, fights);
+    changed = true;
+  }
+  return changed;
+}
+
+function haveMet(fights, a, b) {
+  return fights.some(f => f.status === 'ended' &&
+    ((f.whiteId === a && f.blueId === b) || (f.whiteId === b && f.blueId === a)));
+}
+
+// Art. 23.3: when a loser-bracket survivor would meet a dropped-in loser they already
+// fought, the dropped-in losers of two contests in that round are swapped. Only
+// not-yet-started contests are touched, and only when the swap creates no new rematch.
+// Returns true when anything changed.
+function avoidRematches(fights) {
+  let changed = false;
+  for (const a of fights) {
+    if (a.status !== 'pending' || !a.loserOf || !a.whiteId || !a.blueId) continue;
+    if (!haveMet(fights, a.whiteId, a.blueId)) continue;
+    const b = fights.find(f => f !== a && f.status === 'pending' && f.loserOf &&
+      f.categoryId === a.categoryId && f.bracketType === 'loser' && f.bracketRound === a.bracketRound &&
+      !haveMet(fights, a.whiteId, f.blueId) &&
+      !(f.whiteId && a.blueId && haveMet(fights, f.whiteId, a.blueId)));
+    if (!b) continue;
+    [a.blueId, b.blueId] = [b.blueId, a.blueId];
+    [a.loserOf, b.loserOf] = [b.loserOf, a.loserOf];
+    changed = true;
+  }
+  return changed;
+}
+
+function settleBracket(fights) {
+  const byId = new Map(fights.map(f => [f.id, f]));
+  let changed = true;
+  while (changed) {
+    changed = resolveByes(fights, byId) | avoidRematches(fights);
+  }
+}
+
 export function advanceFight(fight, allFights, allPools) {
   const updatedFights = allFights.map(f => ({ ...f }));
   const updatedPools = allPools.map(p => ({ ...p }));
 
   if (!fight.score || !fight.score.winner) return { updatedFights, updatedPools };
 
-  const winnerId = fight.score.winner === 'white' ? fight.whiteId : fight.blueId;
-  const loserId = fight.score.winner === 'white' ? fight.blueId : fight.whiteId;
+  placeResult(fight, updatedFights);
+  settleBracket(updatedFights);
 
-  // Update bracket next fights
-  for (const f of updatedFights) {
-    // Winner bracket advancement
-    if (f.prevFight1Id === fight.id || f.prevFight2Id === fight.id) {
-      if (f.bracketType === 'winner' || f.bracketType === 'grand-final') {
-        if (f.prevFight1Id === fight.id) {
-          f.whiteId = winnerId;
-        } else if (f.prevFight2Id === fight.id) {
-          f.blueId = winnerId;
-        }
-      } else if (f.bracketType === 'loser') {
-        if (f.prevFight1Id === fight.id) {
-          f.whiteId = winnerId;
-        } else if (f.prevFight2Id === fight.id) {
-          f.blueId = winnerId;
-        } else if (f.prevLbFightId === fight.id) {
-          f.whiteId = winnerId;
-        }
-      }
-    }
-
-    // Loser drops from winner bracket into loser bracket
-    if (f.loserOf === fight.id || f.loserOf1 === fight.id || f.loserOf2 === fight.id) {
-      if (f.loserOf === fight.id) {
-        f.blueId = loserId;
-      } else if (f.loserOf1 === fight.id) {
-        f.whiteId = loserId;
-      } else if (f.loserOf2 === fight.id) {
-        f.blueId = loserId;
-      }
-    }
-
-    // LB prev fight advancement
-    if (f.prevLbFightId === fight.id) {
-      f.whiteId = winnerId;
-    }
-  }
-
-  // Update pool standings
   if (fight.poolId) {
     const poolIdx = updatedPools.findIndex(p => p.id === fight.poolId);
     if (poolIdx !== -1) {
       const pool = updatedPools[poolIdx];
+      skipDecidedBestOfThree(pool, updatedFights);
       const poolFights = updatedFights.filter(f => f.poolId === fight.poolId && f.status === 'ended');
       updatedPools[poolIdx] = {
         ...pool,
@@ -518,64 +562,95 @@ export function advanceFight(fight, allFights, allPools) {
   return { updatedFights, updatedPools };
 }
 
-export function calculatePoolStandings(pool, fights) {
-  const competitorIds = pool.competitorIds || [];
-  const standings = {};
-
-  for (const id of competitorIds) {
-    standings[id] = {
-      competitorId: id,
-      wins: 0,
-      losses: 0,
-      points: 0,
-      ipponsScored: 0,
-      ipponsConc: 0
-    };
+// Art. 22.2: in a pool of two, the third contest is only fought at one win each.
+function skipDecidedBestOfThree(pool, fights) {
+  if ((pool.competitorIds || []).length !== 2) return;
+  const poolFights = fights.filter(f => f.poolId === pool.id);
+  const wins = {};
+  for (const f of poolFights) {
+    if (f.status !== 'ended' || !f.score.winner) continue;
+    const w = f.score.winner === 'white' ? f.whiteId : f.blueId;
+    wins[w] = (wins[w] || 0) + 1;
   }
+  if (!Object.values(wins).some(n => n >= 2)) return;
+  for (const f of poolFights) {
+    if (f.status === 'pending') {
+      f.status = 'skipped';
+      f.isBye = true;
+    }
+  }
+}
 
-  for (const fight of fights) {
-    if (fight.status !== 'ended' || !fight.score || !fight.score.winner) continue;
+// Puts the winner and loser of `fight` into the bracket fights it feeds. Mutates `fights`.
+function placeResult(fight, fights) {
+  const winnerId = fight.score.winner === 'white' ? fight.whiteId : fight.blueId;
+  const loserId = fight.score.winner === 'white' ? fight.blueId : fight.whiteId;
+
+  for (const f of fights) {
+    if (f.prevFight1Id === fight.id) f.whiteId = winnerId;
+    if (f.prevFight2Id === fight.id) f.blueId = winnerId;
+    if (f.prevLbFightId === fight.id) f.whiteId = winnerId;
+    if (f.loserOf1 === fight.id) f.whiteId = loserId;
+    if (f.loserOf2 === fight.id) f.blueId = loserId;
+    if (f.loserOf === fight.id) f.blueId = loserId;
+  }
+}
+
+function emptyStanding(competitorId) {
+  return { competitorId, wins: 0, losses: 0, points: 0, winTimeMs: 0 };
+}
+
+// Contest time of a fight: regular time used plus any golden score.
+function contestTimeMs(fight) {
+  const clock = fight.score.clock || {};
+  const duration = fight.durationMs;
+  if (!duration) return 0; // fights drawn before durationMs was stored
+  const regular = Math.max(0, duration - (clock.remainingMs ?? duration));
+  return regular + (clock.goldenScore ? (clock.elapsedGs || 0) : 0);
+}
+
+// Art. 22.4: wins → sum of fight scores (art. 20: the winner's deciding score, max 10)
+// → direct comparison between two → shortest total time of won contests. A tie left
+// after that needs decision contests (22.4f), which the organiser runs by hand.
+export function calculatePoolStandings(pool, fights) {
+  const standings = {};
+  for (const id of pool.competitorIds || []) standings[id] = emptyStanding(id);
+
+  const ended = fights.filter(f => f.status === 'ended' && f.score && f.score.winner);
+  for (const fight of ended) {
     const winnerId = fight.score.winner === 'white' ? fight.whiteId : fight.blueId;
     const loserId = fight.score.winner === 'white' ? fight.blueId : fight.whiteId;
-    const method = fight.score.method;
-    const pts = standingsPoints(method);
-
     if (standings[winnerId]) {
       standings[winnerId].wins++;
-      standings[winnerId].points += pts;
-      if (method === 'ippon' || method === 'waza-ari-awasete-ippon' || method === 'hansoku-make' || method === 'shido-hansoku-make') {
-        standings[winnerId].ipponsScored++;
-      }
+      standings[winnerId].points += standingsPoints(fight.score.method);
+      standings[winnerId].winTimeMs += contestTimeMs(fight);
     }
-    if (standings[loserId]) {
-      standings[loserId].losses++;
-      if (method === 'ippon' || method === 'waza-ari-awasete-ippon' || method === 'hansoku-make' || method === 'shido-hansoku-make') {
-        standings[loserId].ipponsConc++;
-      }
-    }
+    if (standings[loserId]) standings[loserId].losses++;
   }
 
-  // JBN art. 22: wins → points sum → head-to-head → ippons scored → ippons conceded
-  const arr = Object.values(standings);
-  arr.sort((a, b) => {
-    if (b.wins !== a.wins) return b.wins - a.wins;
-    if (b.points !== a.points) return b.points - a.points;
-    // Direct head-to-head comparison
-    const h2hFight = fights.find(f =>
-      f.status === 'ended' &&
-      ((f.whiteId === a.competitorId && f.blueId === b.competitorId) ||
-       (f.whiteId === b.competitorId && f.blueId === a.competitorId))
-    );
-    if (h2hFight && h2hFight.score) {
-      const h2hWinner = h2hFight.score.winner === 'white' ? h2hFight.whiteId : h2hFight.blueId;
-      if (h2hWinner === a.competitorId) return -1;
-      if (h2hWinner === b.competitorId) return 1;
-    }
-    if (b.ipponsScored !== a.ipponsScored) return b.ipponsScored - a.ipponsScored;
-    return a.ipponsConc - b.ipponsConc;
-  });
+  const sorted = Object.values(standings).sort((a, b) => b.wins - a.wins || b.points - a.points);
 
-  return arr;
+  // Re-order each group level on wins and points.
+  const result = [];
+  for (let i = 0; i < sorted.length;) {
+    let j = i;
+    while (j < sorted.length && sorted[j].wins === sorted[i].wins && sorted[j].points === sorted[i].points) j++;
+    const group = sorted.slice(i, j);
+    if (group.length === 2) {
+      const [a, b] = group;
+      const h2h = ended.find(f =>
+        (f.whiteId === a.competitorId && f.blueId === b.competitorId) ||
+        (f.whiteId === b.competitorId && f.blueId === a.competitorId));
+      const h2hWinner = h2h && (h2h.score.winner === 'white' ? h2h.whiteId : h2h.blueId);
+      if (h2hWinner === b.competitorId) group.reverse();
+      else if (!h2hWinner) group.sort((x, y) => x.winTimeMs - y.winTimeMs);
+    } else if (group.length > 2) {
+      group.sort((x, y) => x.winTimeMs - y.winTimeMs);
+    }
+    result.push(...group);
+    i = j;
+  }
+  return result;
 }
 
 export function getWinMethod(fight) {
