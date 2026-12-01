@@ -99,14 +99,27 @@ ws.on('fight:osaekomi', (data) => {
 
 ws.on('fight:golden_score', (data) => {
   if (data.fightId !== currentFightId) return;
-  document.getElementById('goldenScoreBanner').classList.add('show');
+  showBannerText(t('goldenScore'));
   onClockUpdate(data.score ? data.score.clock : null);
   updateScore(data.score);
 });
 
+ws.on('fight:hantei_required', (data) => {
+  if (data.fightId !== currentFightId) return;
+  stopClockLoop();
+  showBannerText(t('hanteiRequired'));
+});
+
+function showBannerText(text) {
+  const banner = document.getElementById('goldenScoreBanner');
+  banner.textContent = text;
+  banner.classList.add('show');
+}
+
 ws.on('fight:ended', (data) => {
   if (data.fightId !== currentFightId) return;
   stopClockLoop();
+  if (data.method === 'hikiwake') showBannerText(t('hikiwake'));
   showWinner(data.winner, data.method, data.score);
   stopOsaekomiDisplay();
   clearPendingFlash();
@@ -150,7 +163,7 @@ function showFight(fight, white, blue, category) {
     if (fight.score.clock) onClockUpdate(fight.score.clock);
     if (fight.score.osaekomi) updateOsaekomi(fight.score.osaekomi);
     if (fight.score.clock && fight.score.clock.goldenScore) {
-      document.getElementById('goldenScoreBanner').classList.add('show');
+      showBannerText(t('goldenScore'));
     }
     if (fight.status === 'ended' && fight.score.winner) {
       showWinner(fight.score.winner, fight.score.method, fight.score);
@@ -216,7 +229,7 @@ function updateScore(score) {
   if (score.clock) onClockUpdate(score.clock);
   if (score.osaekomi && !score.osaekomi.active) updateOsaekomi(score.osaekomi);
   if (score.clock && score.clock.goldenScore) {
-    document.getElementById('goldenScoreBanner').classList.add('show');
+    showBannerText(t('goldenScore'));
   }
 }
 
@@ -425,9 +438,14 @@ function renderPoolBracket(pool, fights) {
       <th>#</th><th>${t('name')}</th><th>${t('wins')}</th><th>${t('losses')}</th><th>${t('points')}</th>
     </tr></thead><tbody>`;
 
+    // Medal colours only for placings that carry a prize (JBN 4.03 art. 24: a prize
+    // needs at least one won contest); none until the pool is finished.
+    const placings = pool.placings || [];
     standings.forEach((s, i) => {
       const comp = state.competitors.find(c => c.id === s.competitorId);
-      const rankClass = i === 0 ? 'gold' : i === 1 ? 'silver' : i === 2 ? 'bronze' : '';
+      const placing = placings.find(p => p.competitorId === s.competitorId);
+      const rankClass = !placing || !placing.prize ? ''
+        : placing.place === 1 ? 'gold' : placing.place === 2 ? 'silver' : placing.place === 3 ? 'bronze' : '';
       html += `<tr>
         <td class="rank ${rankClass}">${i + 1}</td>
         <td>${esc(comp ? comp.name : '?')}</td>

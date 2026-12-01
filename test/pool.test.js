@@ -105,6 +105,29 @@ test('art. 22.4e: golden-score time counts toward the total time', () => {
   assert.deepEqual(s.pools[0].standings.map(x => x.competitorId), ['c1', 'c3', 'c2']);
 });
 
+test('art. 22.4b: hikiwake count ranks right after wins (-7/-9)', () => {
+  // Everyone has one win. c1 has two hikiwake but only 7 points; c2 and c3 one
+  // hikiwake and 10 points (c2 beat c3); c4 none.
+  const competitors = ['c1', 'c2', 'c3', 'c4'].map(id => ({ id, club: '' }));
+  let s = generateDraw({ id: 'cat', format: 'roundrobin', ageCategory: 'U9' }, competitors);
+  const hikiwake = (state, a, b) => {
+    const fight = state.fights.find(f => f.status === 'pending' && [f.whiteId, f.blueId].sort().join() === [a, b].sort().join());
+    const done = { ...fight, status: 'ended', score: { ...fight.score, winner: null, method: 'hikiwake' } };
+    const fights = state.fights.map(f => (f.id === done.id ? done : f));
+    const { updatedFights, updatedPools } = advanceFight(done, fights, state.pools);
+    return { fights: updatedFights, pools: updatedPools };
+  };
+  s = hikiwake(s, 'c1', 'c2');
+  s = hikiwake(s, 'c1', 'c3');
+  s = play(s, 'c1', 'c4', 'c1', 'waza-ari');
+  s = play(s, 'c2', 'c3', 'c2', 'ippon');
+  s = play(s, 'c2', 'c4', 'c4', 'ippon');
+  s = play(s, 'c3', 'c4', 'c3', 'ippon');
+  // c3 has no hikiwake win... c3: W(c4), L(c2), HW(c1) → 1 win, 1 HW, 10 pts
+  assert.deepEqual(s.pools[0].standings.map(x => x.competitorId), ['c1', 'c2', 'c3', 'c4']);
+  assert.equal(s.pools[0].standings[0].draws, 2);
+});
+
 test('calculatePoolStandings ignores fights that are not ended', () => {
   const { pools, fights } = pool(3);
   const standings = calculatePoolStandings(pools[0], fights);

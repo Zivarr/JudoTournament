@@ -158,6 +158,26 @@ test('art. 23 diagram: each bronze contest takes the semi-final loser from the o
   }
 });
 
+test('art. 23.3: only contests in the same category count as having met', () => {
+  // The bronze opponents have already fought each other in another category (e.g.
+  // an open class). That must not trigger a rematch swap: the crossover stays.
+  for (const seed of [1, 2, 3]) {
+    const pick = strategies['lower number wins'];
+    const first = draw(8, { seed });
+    const lbLastOf = fs => Math.max(...fs.filter(f => f.bracketType === 'loser').map(f => f.bracketRound));
+    const plain = playAll(first.fights, first.pools, pick);
+    const other = plain.filter(f => f.bracketType === 'loser' && f.bracketRound === lbLastOf(plain))
+      .map((f, i) => ({ id: `x${i}`, categoryId: 'other', status: 'ended', whiteId: f.whiteId, blueId: f.blueId, score: { winner: 'white' } }));
+    const { fights, pools } = draw(8, { seed });
+    const played = playAll([...fights, ...other], pools, pick).filter(f => f.categoryId === 'cat');
+    const semis = played.filter(f => f.bracketType === 'winner').sort((a, b) => b.bracketRound - a.bracketRound)
+      .filter((f, _, all) => f.bracketRound === all[0].bracketRound - 1).sort((a, b) => a.bracketSlot - b.bracketSlot);
+    const lbLast = Math.max(...played.filter(f => f.bracketType === 'loser').map(f => f.bracketRound));
+    const bronze = played.filter(f => f.bracketType === 'loser' && f.bracketRound === lbLast).sort((a, b) => a.bracketSlot - b.bracketSlot);
+    bronze.forEach((b, i) => assert.equal(b.loserOf, semis[semis.length - 1 - i].id, `seed=${seed}: bronze ${i} swapped because of another category`));
+  }
+});
+
 test('art. 23.3: semi-final losers cross over, so a full 8-person bracket has no rematches', () => {
   for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
     for (const [name, pick] of Object.entries(strategies)) {

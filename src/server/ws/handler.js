@@ -33,11 +33,6 @@ function pickFields(source, allowed) {
   return out;
 }
 
-function recordEvent(fight, event) {
-  if (!fight.scoreHistory) fight.scoreHistory = [];
-  fight.scoreHistory.push({ ...event, timestamp: Date.now() });
-}
-
 // Shared end-of-fight bookkeeping: propagate the winner into the bracket and
 // recompute pool standings. Every path that sets `status = 'ended'` must call this,
 // otherwise the result never leaves the fight it happened on.
@@ -48,37 +43,65 @@ function finishFight(fight) {
   broadcastAll('bracket:updated', { categoryId: fight.categoryId, pools: updatedPools, fights: updatedFights });
 }
 
-// Called by the clock when regulation time hits zero. Under IJF/JBN rules a score
-// difference decides the contest there and then; only a level score goes to golden
-// score. Returns true when the fight was ended so the clock stops counting.
-function endFightOnTime(fightId) {
+// Applies a score event through the engine (which knows golden score, hikiwake etc.)
+// and, when that ends the contest, stops the clock and hold, tells the mat and moves
+// the result on. Returns the updated fight.
+function applyEvent(fightId, event) {
   const state = getState();
-  const fight = state.fights.find(f => f.id === fightId);
+  const idx = state.fights.findIndex(f => f.id === fightId);
+  if (idx === -1) return null;
+  const before = state.fights[idx];
+  const wasEnded = before.status === 'ended';
+  const after = engine.applyScore(before, event);
+  if (after.status === 'ended' && !wasEnded) {
+    // Snapshot the clock on the live object first, so the used time is stored.
+    after.score.clock.running = before.score.clock.running;
+    state.fights[idx] = after;
+    stopClock(fightId);
+    stopOsaekomi(fightId);
+  } else {
+    state.fights[idx] = after;
+  }
+  const fight = state.fights[idx];
+  broadcastToTatami(fight.tatami, 'fight:score', { fightId, score: fight.score });
+  if (fight.status === 'ended' && !wasEnded) {
+    broadcastToTatami(fight.tatami, 'fight:ended', {
+      fightId,
+      winner: fight.score.winner,
+      winnerId: fight.score.winner ? (fight.score.winner === 'white' ? fight.whiteId : fight.blueId) : null,
+      method: fight.score.method,
+      score: fight.score
+    });
+    finishFight(fight);
+  }
+  return fight;
+}
+
+// Called by the clock when regulation time hits zero (JBN 4.01 §13.3, 4.02): a score
+// difference decides the contest, a level -7/-9 pool contest is hikiwake, anything
+// else goes to golden score. Returns true when the fight was ended.
+function endFightOnTime(fightId) {
+  const fight = getState().fights.find(f => f.id === fightId);
   if (!fight) return false;
   if (fight.status === 'ended') return true;
 
-  const leader = engine.scoreLeader(fight.score);
-  if (!leader) return false;
-
-  recordEvent(fight, { type: 'time-decision', side: leader.side, method: leader.method });
-  fight.score.winner = leader.side;
-  fight.score.method = leader.method;
-  fight.status = 'ended';
-  stopClock(fightId);
-  stopOsaekomi(fightId);
-
-  const winnerId = leader.side === 'white' ? fight.whiteId : fight.blueId;
-  broadcastToTatami(fight.tatami, 'fight:score', { fightId, score: fight.score });
-  broadcastToTatami(fight.tatami, 'fight:ended', {
-    fightId,
-    winner: leader.side,
-    winnerId,
-    method: leader.method,
-    score: fight.score
-  });
-  finishFight(fight);
+  const outcome = engine.timeUpOutcome(fight);
+  if (outcome.result === 'golden-score') return false;
+  applyEvent(fightId, outcome.result === 'win'
+    ? { type: 'time-decision', side: outcome.side, method: outcome.method }
+    : { type: 'hikiwake' });
   save();
   return true;
+}
+
+// Called by the clock when a limited golden score (-11/-13) runs out: the clock has
+// stopped and the referee decides (hantei) via fight:referee_decision.
+function requireHantei(fightId) {
+  const fight = getState().fights.find(f => f.id === fightId);
+  if (!fight) return;
+  fight.score.clock.hanteiRequired = true;
+  broadcastToTatami(fight.tatami, 'fight:hantei_required', { fightId, clock: fight.score.clock });
+  save();
 }
 
 function makeClockBroadcaster(tatami) {
@@ -121,9 +144,10 @@ export function handleConnection(ws, req) {
         if (!fight) { safeSend(ws, { type: 'error', message: 'Fight not found' }); return; }
         if (fight.status === 'ended') return;
         fight.status = 'active';
+        if (engine.goldenScoreLimitReached(fight)) { requireHantei(fightId); return; }
         startClock(fightId, (event, data) => {
           broadcastToTatami(fight.tatami, event, data);
-        }, endFightOnTime);
+        }, endFightOnTime, requireHantei);
         broadcastToTatami(fight.tatami, 'clock:started', { fightId, clock: fight.score.clock });
         save();
         break;
@@ -146,33 +170,10 @@ export function handleConnection(ws, req) {
       case 'score:shido':
       case 'score:hansoku': {
         if (!validatePin(pin)) { safeSend(ws, { type: 'error', message: 'wrongPin' }); return; }
-        const scoreType = type.split(':')[1];
         const { fightId, side } = msg;
-        const fightIdx = state.fights.findIndex(f => f.id === fightId);
-        if (fightIdx === -1) return;
-        if (state.fights[fightIdx].status === 'ended') return;
-
-        const updatedFight = engine.applyScore(state.fights[fightIdx], { type: scoreType, side });
-        state.fights[fightIdx] = updatedFight;
-
-        broadcastToTatami(updatedFight.tatami, 'fight:score', { fightId, score: updatedFight.score });
-
-        if (updatedFight.status === 'ended') {
-          stopClock(fightId);
-          stopOsaekomi(fightId);
-
-          const winnerId = updatedFight.score.winner === 'white' ? updatedFight.whiteId : updatedFight.blueId;
-          broadcastToTatami(updatedFight.tatami, 'fight:ended', {
-            fightId,
-            winner: updatedFight.score.winner,
-            winnerId,
-            method: updatedFight.score.method,
-            score: updatedFight.score
-          });
-
-          finishFight(updatedFight);
-        }
-
+        const fight = state.fights.find(f => f.id === fightId);
+        if (!fight || fight.status === 'ended') return;
+        applyEvent(fightId, { type: type.split(':')[1], side });
         save();
         break;
       }
@@ -220,81 +221,39 @@ export function handleConnection(ws, req) {
         // Commits the pendingScore staged by the clock tick into the official fight score.
         // The operator confirms (or cancels) after the hold is broken, so scores are never
         // applied automatically — a human always verifies the osaekomi was valid.
+        // The score goes through the engine like any other, so golden score (a hold
+        // there ends at yuko) and bracket advancement work the same way.
         if (!validatePin(pin)) { safeSend(ws, { type: 'error', message: 'wrongPin' }); return; }
         const { fightId } = msg;
-        const fightIdx = state.fights.findIndex(f => f.id === fightId);
-        if (fightIdx === -1) return;
-        const fight = state.fights[fightIdx];
+        const fight = state.fights.find(f => f.id === fightId);
         if (!fight || fight.status === 'ended') return;
         const osa = fight.score.osaekomi;
         if (!osa || !osa.pendingScore) return;
 
         const { side } = osa;
-
-        if (osa.pendingScore === 'yuko') {
-          recordEvent(fight, { type: 'yuko', side, source: 'osaekomi' });
-          fight.score[side].yuko = (fight.score[side].yuko || 0) + 1;
+        const pending = osa.pendingScore;
+        osa.pendingScore = null;
+        if (pending === 'yuko') {
           osa.yukoAwarded = true;
-          osa.pendingScore = null;
-          broadcastToTatami(fight.tatami, 'fight:score', { fightId, score: fight.score });
-          broadcastToTatami(fight.tatami, 'fight:osaekomi', { fightId, osaekomi: osa });
-
-        } else if (osa.pendingScore === 'wazaAri') {
+          applyEvent(fightId, { type: 'yuko', side, source: 'osaekomi' });
+        } else if (pending === 'wazaAri') {
           // Waza-ari supersedes the earlier yuko from the same hold — retract it first.
           // The retraction is recorded too, so replaying the history reproduces it.
           if (osa.yukoAwarded) {
-            recordEvent(fight, { type: 'retract-yuko', side, source: 'osaekomi' });
-            fight.score[side].yuko = Math.max(0, (fight.score[side].yuko || 0) - 1);
             osa.yukoAwarded = false;
+            applyEvent(fightId, { type: 'retract-yuko', side, source: 'osaekomi' });
           }
-          recordEvent(fight, { type: 'wazaari', side, source: 'osaekomi' });
-          fight.score[side].wazaAri = (fight.score[side].wazaAri || 0) + 1;
           osa.wazaAriAwarded = true;
-          osa.pendingScore = null;
-          // Two waza-ari = ippon (waza-ari-awasete-ippon), fight ends immediately.
-          if (fight.score[side].wazaAri >= 2) {
-            fight.score[side].ippon = true;
-            fight.score.winner = side;
-            fight.score.method = 'waza-ari-awasete-ippon';
-            fight.status = 'ended';
-            stopClock(fightId);
-            stopOsaekomi(fightId);
-            broadcastToTatami(fight.tatami, 'fight:score', { fightId, score: fight.score });
-            broadcastToTatami(fight.tatami, 'fight:ended', {
-              fightId,
-              winner: fight.score.winner,
-              winnerId: fight.score.winner === 'white' ? fight.whiteId : fight.blueId,
-              method: fight.score.method,
-              score: fight.score
-            });
-          } else {
-            broadcastToTatami(fight.tatami, 'fight:score', { fightId, score: fight.score });
-            broadcastToTatami(fight.tatami, 'fight:osaekomi', { fightId, osaekomi: osa });
-          }
-
-        } else if (osa.pendingScore === 'ippon') {
-          recordEvent(fight, { type: 'ippon', side, source: 'osaekomi' });
-          fight.score[side].ippon = true;
-          fight.score.winner = side;
-          fight.score.method = 'ippon';
-          fight.status = 'ended';
+          applyEvent(fightId, { type: 'wazaari', side, source: 'osaekomi' });
+        } else if (pending === 'ippon') {
           osa.ipponAwarded = true;
-          osa.pendingScore = null;
-          stopClock(fightId);
-          stopOsaekomi(fightId);
-          broadcastToTatami(fight.tatami, 'fight:score', { fightId, score: fight.score });
-          broadcastToTatami(fight.tatami, 'fight:ended', {
-            fightId,
-            winner: fight.score.winner,
-            winnerId: fight.score.winner === 'white' ? fight.whiteId : fight.blueId,
-            method: fight.score.method,
-            score: fight.score
-          });
+          applyEvent(fightId, { type: 'ippon', side, source: 'osaekomi' });
         }
 
-        // A confirmed osaekomi can end the fight (ippon, or waza-ari-awasete-ippon),
-        // so the winner still has to reach the next bracket fight and the standings.
-        if (fight.status === 'ended') finishFight(fight);
+        const updated = getState().fights.find(f => f.id === fightId);
+        if (updated.status !== 'ended') {
+          broadcastToTatami(updated.tatami, 'fight:osaekomi', { fightId, osaekomi: updated.score.osaekomi });
+        }
 
         save();
         break;
@@ -366,30 +325,28 @@ export function handleConnection(ws, req) {
       case 'fight:referee_decision': {
         if (!validatePin(pin)) { safeSend(ws, { type: 'error', message: 'wrongPin' }); return; }
         const { fightId, side } = msg;
-        const fightIdx = state.fights.findIndex(f => f.id === fightId);
-        if (fightIdx === -1) return;
-        const fight = state.fights[fightIdx];
-        if (fight.status === 'ended') return;
+        const fight = state.fights.find(f => f.id === fightId);
+        if (!fight || fight.status === 'ended') return;
+        // Recorded in the history, so score:undo can replay past it.
+        applyEvent(fightId, { type: 'referee-decision', side });
+        save();
+        break;
+      }
 
-        // Recorded so score:undo can replay past it instead of silently dropping it.
-        recordEvent(fight, { type: 'referee-decision', side });
-        fight.score.winner = side;
-        fight.score.method = 'referee-decision';
-        fight.status = 'ended';
-        stopClock(fightId);
-        stopOsaekomi(fightId);
-
-        const winnerId = side === 'white' ? fight.whiteId : fight.blueId;
-        broadcastToTatami(fight.tatami, 'fight:score', { fightId, score: fight.score });
-        broadcastToTatami(fight.tatami, 'fight:ended', {
-          fightId,
-          winner: side,
-          winnerId,
-          method: 'referee-decision',
-          score: fight.score
-        });
-
-        finishFight(fight);
+      case 'admin:withdraw_competitor': {
+        // JBN 4.03 art. 21.4: the draw stays; every contest the competitor has not
+        // fought yet is won by the opponent as fusen-gachi.
+        if (!validatePin(pin)) { safeSend(ws, { type: 'error', message: 'wrongPin' }); return; }
+        const { categoryId, competitorId } = msg;
+        const category = state.categories.find(c => c.id === categoryId);
+        if (!category || !(category.competitorIds || []).includes(competitorId)) {
+          safeSend(ws, { type: 'error', message: 'Competitor not in category' });
+          return;
+        }
+        const { updatedFights, updatedPools } =
+          engine.withdrawCompetitor(competitorId, categoryId, state.fights, state.pools);
+        setState({ fights: updatedFights, pools: updatedPools });
+        broadcastAll('bracket:updated', { categoryId, pools: updatedPools, fights: updatedFights });
         save();
         break;
       }

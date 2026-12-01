@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { osaekomiPendingScore, goldenScoreLimitReached } from './engine.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.JUDO_DATA_DIR || path.join(__dirname, '..', '..', 'data');
@@ -183,8 +184,9 @@ export function activateTournament(id) {
 }
 
 // onTimeExpired is called when regulation time reaches zero; it returns true when
-// the fight was decided on score there and then, and false to go to golden score.
-export function startClock(fightId, broadcastFn, onTimeExpired) {
+// the fight was decided there and then (on score, or hikiwake), and false to go to
+// golden score. onGoldenScoreLimit is called when a limited golden score runs out.
+export function startClock(fightId, broadcastFn, onTimeExpired, onGoldenScoreLimit) {
   if (activeClockIntervals.has(fightId)) {
     return; // already running
   }
@@ -223,19 +225,19 @@ export function startClock(fightId, broadcastFn, onTimeExpired) {
     }
 
     // Check osaekomi — set pending score for referee to confirm
-    // IJF thresholds: 5s → yuko, 10s → waza-ari, 20s → ippon.
+    // 5s → yuko, 10s → waza-ari, 20s → ippon; in golden score the hold ends at yuko.
     // pendingScore is staged here and committed only when the operator confirms via osaekomi:confirm.
     if (f.score.osaekomi && f.score.osaekomi.active && f.score.osaekomi.startedAt) {
-      const osaElapsed = now - f.score.osaekomi.startedAt;
       const osa = f.score.osaekomi;
+      osa.pendingScore = osaekomiPendingScore(osa, now - osa.startedAt, Boolean(f.score.clock.goldenScore));
+    }
 
-      if (osaElapsed >= 20000 && !osa.ipponAwarded && osa.pendingScore !== 'ippon') {
-        osa.pendingScore = 'ippon';
-      } else if (osaElapsed >= 10000 && !osa.wazaAriAwarded && osa.pendingScore !== 'wazaAri' && osa.pendingScore !== 'ippon') {
-        osa.pendingScore = 'wazaAri';
-      } else if (osaElapsed >= 5000 && !osa.yukoAwarded && !osa.pendingScore) {
-        osa.pendingScore = 'yuko';
-      }
+    // -11/-13: golden score ends after one minute; the referee then decides (hantei).
+    const holdOpen = f.score.osaekomi && (f.score.osaekomi.active || f.score.osaekomi.pendingScore);
+    if (!holdOpen && goldenScoreLimitReached(f)) {
+      stopClock(fightId);
+      if (onGoldenScoreLimit) onGoldenScoreLimit(fightId);
+      return;
     }
 
     // Check time expiry. A score difference decides the contest at time; golden

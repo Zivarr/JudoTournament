@@ -5,9 +5,20 @@ export function applyScore(fight, event, now = Date.now()) {
   const { type, side } = event;
   const opponent = side === 'white' ? 'blue' : 'white';
 
+  // JBN 4.01 §13.4: golden score is won by the first technical score. Each history
+  // event records whether it happened in golden score, so replaying the history
+  // (score:undo) applies the rule only to the events it applied to at the time.
+  const goldenScore = event.goldenScore ?? Boolean(f.score.clock && f.score.clock.goldenScore);
+  const endWith = (winner, method) => {
+    f.score.winner = winner;
+    f.score.method = method;
+    f.status = 'ended';
+    f.score.clock.running = false;
+  };
+
   // Record history
   if (!f.scoreHistory) f.scoreHistory = [];
-  f.scoreHistory.push({ ...event, timestamp: now });
+  f.scoreHistory.push({ ...event, goldenScore, timestamp: now });
 
   switch (type) {
     case 'ippon':
@@ -26,11 +37,24 @@ export function applyScore(fight, event, now = Date.now()) {
         f.score.method = 'waza-ari-awasete-ippon';
         f.status = 'ended';
         f.score.clock.running = false;
+      } else if (goldenScore) {
+        endWith(side, 'waza-ari');
       }
       break;
 
     case 'yuko':
       f.score[side].yuko = (f.score[side].yuko || 0) + 1;
+      if (goldenScore) endWith(side, 'yuko');
+      break;
+
+    case 'hikiwake':
+      // JBN 4.02: -7/-9 pool contests level at time end in a draw.
+      endWith(null, 'hikiwake');
+      break;
+
+    case 'fusen-gachi':
+      // JBN 4.03 art. 21.4: win against a withdrawn competitor.
+      endWith(side, 'fusen-gachi');
       break;
 
     case 'shido':
@@ -108,10 +132,54 @@ export function replayScore(baseFight, history) {
   f.scoreHistory = [];
 
   for (const event of history) {
-    f = applyScore(f, event);
+    // Events from before golden score was recorded per event count as regular time.
+    f = applyScore(f, { ...event, goldenScore: event.goldenScore ?? false }, event.timestamp);
     if (f.status === 'ended') break;
   }
   return f;
+}
+
+// What happens when regulation time runs out (JBN 4.01 §13.3, 4.02):
+//   a score difference decides the contest; level in a -7/-9 pool contest is hikiwake;
+//   otherwise golden score.
+export function timeUpOutcome(fight) {
+  const leader = scoreLeader(fight.score);
+  if (leader) return { result: 'win', side: leader.side, method: leader.method };
+  if (fight.rules && fight.rules.hikiwake) return { result: 'hikiwake' };
+  return { result: 'golden-score' };
+}
+
+// JBN 4.02: -11/-13 golden score lasts one minute; after that the referee decides (hantei).
+export function goldenScoreLimitReached(fight) {
+  const limit = fight.rules && fight.rules.goldenScoreLimitMs;
+  const clock = fight.score && fight.score.clock;
+  return Boolean(limit && clock && clock.goldenScore && (clock.elapsedGs || 0) >= limit);
+}
+
+// Staged hold-down score after `elapsedMs`: 5 s yuko, 10 s waza-ari, 20 s ippon.
+// A hold started in golden score ends the contest at yuko (JBN 4.01 §13.5.3).
+export function osaekomiPendingScore(osa, elapsedMs, goldenScore) {
+  let pending = osa.pendingScore || null;
+  if (goldenScore) {
+    if (elapsedMs >= 5000 && !osa.yukoAwarded && !pending) pending = 'yuko';
+    return pending;
+  }
+  if (elapsedMs >= 20000 && !osa.ipponAwarded) pending = 'ippon';
+  else if (elapsedMs >= 10000 && !osa.wazaAriAwarded && pending !== 'ippon') pending = 'wazaAri';
+  else if (elapsedMs >= 5000 && !osa.yukoAwarded && !pending) pending = 'yuko';
+  return pending;
+}
+
+const HIKIWAKE_AGES = new Set(['U7', 'U9']);
+const ONE_MINUTE_GS_AGES = new Set(['U11', 'U13']);
+
+// Per-contest rules that depend on the category's age group (JBN 4.02). Hikiwake only
+// applies in pools: an elimination contest needs a winner.
+function contestRules(category, isPoolFight) {
+  return {
+    hikiwake: isPoolFight && HIKIWAKE_AGES.has(category.ageCategory),
+    goldenScoreLimitMs: ONE_MINUTE_GS_AGES.has(category.ageCategory) ? 60000 : null
+  };
 }
 
 export function checkFightEnd(fight) {
@@ -222,17 +290,13 @@ export function generateDraw(category, competitors, random = Math.random) {
   const tatami  = category.tatami  || 1;
   const tatami2 = category.tatami2 || null;
 
-  if (category.format === 'roundrobin') {
-    return generateRoundRobin(category, competitors, fightDurationMs, tatami, tatami2);
-  } else if (category.format === 'doubleelim') {
-    return generateDoubleElim(category, competitors, fightDurationMs, tatami, random);
-  } else {
-    if (competitors.length <= 5) {
-      return generateRoundRobin(category, competitors, fightDurationMs, tatami, tatami2);
-    } else {
-      return generateDoubleElim(category, competitors, fightDurationMs, tatami, random);
-    }
-  }
+  const usePool = category.format === 'roundrobin' ||
+    (category.format !== 'doubleelim' && competitors.length <= 5);
+  const result = usePool
+    ? generateRoundRobin(category, competitors, fightDurationMs, tatami, tatami2)
+    : generateDoubleElim(category, competitors, fightDurationMs, tatami, random);
+  for (const fight of result.fights) fight.rules = contestRules(category, usePool);
+  return result;
 }
 
 // Circle method: each player fights at most once per round (guarantees ≥1 rest between fights).
@@ -485,7 +549,7 @@ function slotIsDead(f, side, byId) {
 // Brackets with byes leave fights where one side can never be filled (or neither
 // can). Those are byes too: the present competitor goes through, or the fight is
 // void. Returns true when anything changed.
-function resolveByes(fights, byId) {
+function resolveByes(fights, byId, withdrawnOf) {
   let changed = false;
   for (const f of fights) {
     if (f.status !== 'pending' || !f.bracketType) continue;
@@ -493,9 +557,13 @@ function resolveByes(fights, byId) {
     const blueDead = slotIsDead(f, 'blue', byId);
     if (!(whiteDead && (blueDead || f.blueId)) && !(blueDead && f.whiteId)) continue;
 
+    // A withdrawn competitor does not go through on a bye: the fight is void.
+    let winner = whiteDead && blueDead ? null : (whiteDead ? 'blue' : 'white');
+    if (winner && isWithdrawn(withdrawnOf, f, winner === 'white' ? f.whiteId : f.blueId)) winner = null;
+
     f.isBye = true;
     f.status = 'bye';
-    f.score = { ...f.score, method: 'bye', winner: whiteDead && blueDead ? null : (whiteDead ? 'blue' : 'white') };
+    f.score = { ...f.score, method: 'bye', winner };
     f.winnerId = f.score.winner ? (f.score.winner === 'white' ? f.whiteId : f.blueId) : null;
     if (f.score.winner) placeResult(f, fights);
     changed = true;
@@ -503,8 +571,9 @@ function resolveByes(fights, byId) {
   return changed;
 }
 
-function haveMet(fights, a, b) {
-  return fights.some(f => f.status === 'ended' &&
+// Only contests in the same category count: a competitor may also be in, say, an open class.
+function haveMet(fights, categoryId, a, b) {
+  return fights.some(f => f.status === 'ended' && f.categoryId === categoryId &&
     ((f.whiteId === a && f.blueId === b) || (f.whiteId === b && f.blueId === a)));
 }
 
@@ -516,11 +585,11 @@ function avoidRematches(fights) {
   let changed = false;
   for (const a of fights) {
     if (a.status !== 'pending' || !a.loserOf || !a.whiteId || !a.blueId) continue;
-    if (!haveMet(fights, a.whiteId, a.blueId)) continue;
+    if (!haveMet(fights, a.categoryId, a.whiteId, a.blueId)) continue;
     const b = fights.find(f => f !== a && f.status === 'pending' && f.loserOf &&
       f.categoryId === a.categoryId && f.bracketType === 'loser' && f.bracketRound === a.bracketRound &&
-      !haveMet(fights, a.whiteId, f.blueId) &&
-      !(f.whiteId && a.blueId && haveMet(fights, f.whiteId, a.blueId)));
+      !haveMet(fights, a.categoryId, a.whiteId, f.blueId) &&
+      !(f.whiteId && a.blueId && haveMet(fights, a.categoryId, f.whiteId, a.blueId)));
     if (!b) continue;
     [a.blueId, b.blueId] = [b.blueId, a.blueId];
     [a.loserOf, b.loserOf] = [b.loserOf, a.loserOf];
@@ -529,11 +598,57 @@ function avoidRematches(fights) {
   return changed;
 }
 
-function settleBracket(fights) {
+// Map<categoryId, Set<competitorId>> of withdrawn competitors, kept on the pools.
+function withdrawnByCategory(pools) {
+  const map = new Map();
+  for (const p of pools) {
+    if (!p.withdrawnIds || !p.withdrawnIds.length) continue;
+    if (!map.has(p.categoryId)) map.set(p.categoryId, new Set());
+    for (const id of p.withdrawnIds) map.get(p.categoryId).add(id);
+  }
+  return map;
+}
+
+function isWithdrawn(withdrawnOf, fight, competitorId) {
+  const set = withdrawnOf && withdrawnOf.get(fight.categoryId);
+  return Boolean(set && competitorId && set.has(competitorId));
+}
+
+// Art. 21.4: a not-yet-started contest against a withdrawn competitor is won by the
+// opponent as fusen-gachi; between two withdrawn competitors it is void.
+// Returns true when anything changed.
+function applyWithdrawals(fights, withdrawnOf) {
+  let changed = false;
+  for (const f of fights) {
+    if (f.status !== 'pending' || !f.whiteId || !f.blueId) continue;
+    const whiteOut = isWithdrawn(withdrawnOf, f, f.whiteId);
+    const blueOut = isWithdrawn(withdrawnOf, f, f.blueId);
+    if (!whiteOut && !blueOut) continue;
+    if (!f.bracketType && bestOfThreeDecided(f.poolId, fights)) {
+      f.status = 'skipped';
+      f.isBye = true;
+    } else if (whiteOut && blueOut) {
+      f.isBye = true;
+      f.status = f.bracketType ? 'bye' : 'skipped';
+      f.score = { ...f.score, winner: null, method: 'bye' };
+      f.winnerId = null;
+    } else {
+      const winner = whiteOut ? 'blue' : 'white';
+      f.status = 'ended';
+      f.score = { ...f.score, winner, method: 'fusen-gachi' };
+      f.winnerId = winner === 'white' ? f.whiteId : f.blueId;
+      if (f.bracketType) placeResult(f, fights);
+    }
+    changed = true;
+  }
+  return changed;
+}
+
+function settleBracket(fights, withdrawnOf = new Map()) {
   const byId = new Map(fights.map(f => [f.id, f]));
   let changed = true;
   while (changed) {
-    changed = resolveByes(fights, byId) | avoidRematches(fights);
+    changed = resolveByes(fights, byId, withdrawnOf) | applyWithdrawals(fights, withdrawnOf) | avoidRematches(fights);
   }
 }
 
@@ -541,39 +656,101 @@ export function advanceFight(fight, allFights, allPools) {
   const updatedFights = allFights.map(f => ({ ...f }));
   const updatedPools = allPools.map(p => ({ ...p }));
 
-  if (!fight.score || !fight.score.winner) return { updatedFights, updatedPools };
-
-  placeResult(fight, updatedFights);
-  settleBracket(updatedFights);
-
-  if (fight.poolId) {
-    const poolIdx = updatedPools.findIndex(p => p.id === fight.poolId);
-    if (poolIdx !== -1) {
-      const pool = updatedPools[poolIdx];
-      skipDecidedBestOfThree(pool, updatedFights);
-      const poolFights = updatedFights.filter(f => f.poolId === fight.poolId && f.status === 'ended');
-      updatedPools[poolIdx] = {
-        ...pool,
-        standings: calculatePoolStandings(pool, poolFights)
-      };
-    }
+  if (!fight.score || (!fight.score.winner && fight.score.method !== 'hikiwake')) {
+    return { updatedFights, updatedPools };
   }
+
+  if (fight.score.winner) placeResult(fight, updatedFights);
+  settleBracket(updatedFights, withdrawnByCategory(updatedPools));
+  refreshCategory(fight.categoryId, updatedFights, updatedPools);
 
   return { updatedFights, updatedPools };
 }
 
-// Art. 22.2: in a pool of two, the third contest is only fought at one win each.
-function skipDecidedBestOfThree(pool, fights) {
-  if ((pool.competitorIds || []).length !== 2) return;
-  const poolFights = fights.filter(f => f.poolId === pool.id);
+// Art. 21.4: withdraw a competitor from a drawn category. The draw is kept; every
+// contest they have not fought yet goes to the opponent as fusen-gachi.
+export function withdrawCompetitor(competitorId, categoryId, allFights, allPools) {
+  const updatedFights = allFights.map(f => ({ ...f }));
+  const updatedPools = allPools.map(p => (p.categoryId === categoryId
+    ? { ...p, withdrawnIds: [...new Set([...(p.withdrawnIds || []), competitorId])] }
+    : { ...p }));
+  settleBracket(updatedFights, withdrawnByCategory(updatedPools));
+  refreshCategory(categoryId, updatedFights, updatedPools);
+  return { updatedFights, updatedPools };
+}
+
+// Recomputes what depends on a category's results: the best-of-three skip, pool
+// standings and the prize placings. Mutates the arrays (they are fresh copies).
+function refreshCategory(categoryId, fights, pools) {
+  for (let i = 0; i < pools.length; i++) {
+    let pool = pools[i];
+    if (pool.categoryId !== categoryId) continue;
+    const poolFights = fights.filter(f => f.categoryId === categoryId &&
+      (pool.format !== 'roundrobin' || f.poolId === pool.id));
+    if (pool.format === 'roundrobin') {
+      skipDecidedBestOfThree(pool, fights);
+      pool = { ...pool, standings: calculatePoolStandings(pool, poolFights.filter(f => f.status === 'ended')) };
+    }
+    pools[i] = { ...pool, placings: calculatePlacings(pool, poolFights) };
+  }
+}
+
+const wonBy = (f, id) => f.status === 'ended' && f.score.winner &&
+  (f.score.winner === 'white' ? f.whiteId : f.blueId) === id;
+
+// Art. 24: one first, one second and two shared thirds (elimination), or first,
+// second, third and possibly fourth (pool). A prize needs at least one won contest
+// (a bye is not a contest). Empty until every contest of the category is decided.
+export function calculatePlacings(pool, categoryFights) {
+  if (categoryFights.some(f => f.status === 'pending' || f.status === 'active')) return [];
+  const hasWin = id => categoryFights.some(f => wonBy(f, id));
+  const placing = (competitorId, place, maxPrizePlace) =>
+    ({ competitorId, place, prize: place <= maxPrizePlace && hasWin(competitorId) });
+
+  if (pool.format === 'roundrobin') {
+    return (pool.standings || []).map((s, i) => placing(s.competitorId, i + 1, 4));
+  }
+
+  const decided = f => f.score.winner ? (f.score.winner === 'white' ? f.whiteId : f.blueId) : null;
+  const winners = categoryFights.filter(f => f.bracketType === 'winner');
+  const losers = categoryFights.filter(f => f.bracketType === 'loser');
+  if (!winners.length) return [];
+  const final = winners.reduce((a, b) => (b.bracketRound > a.bracketRound ? b : a));
+  const result = [];
+  const champion = decided(final);
+  if (champion) {
+    result.push(placing(champion, 1, 3));
+    const runnerUp = final.whiteId === champion ? final.blueId : final.whiteId;
+    if (runnerUp) result.push(placing(runnerUp, 2, 3));
+  }
+  if (losers.length) {
+    const lastRound = Math.max(...losers.map(f => f.bracketRound));
+    for (const bronze of losers.filter(f => f.bracketRound === lastRound)) {
+      const third = decided(bronze);
+      if (third) result.push(placing(third, 3, 3));
+    }
+  }
+  return result;
+}
+
+// Art. 22.2: a pool of two is a best of three; it is decided once someone has two wins.
+function bestOfThreeDecided(poolId, fights) {
+  const poolFights = fights.filter(f => f.poolId === poolId);
+  const pairs = new Set(poolFights.map(f => [f.whiteId, f.blueId].sort().join()));
+  if (poolFights.length !== 3 || pairs.size !== 1) return false;
   const wins = {};
   for (const f of poolFights) {
     if (f.status !== 'ended' || !f.score.winner) continue;
     const w = f.score.winner === 'white' ? f.whiteId : f.blueId;
     wins[w] = (wins[w] || 0) + 1;
   }
-  if (!Object.values(wins).some(n => n >= 2)) return;
-  for (const f of poolFights) {
+  return Object.values(wins).some(n => n >= 2);
+}
+
+// Art. 22.2: in a pool of two, the third contest is only fought at one win each.
+function skipDecidedBestOfThree(pool, fights) {
+  if (!bestOfThreeDecided(pool.id, fights)) return;
+  for (const f of fights.filter(x => x.poolId === pool.id)) {
     if (f.status === 'pending') {
       f.status = 'skipped';
       f.isBye = true;
@@ -597,7 +774,7 @@ function placeResult(fight, fights) {
 }
 
 function emptyStanding(competitorId) {
-  return { competitorId, wins: 0, losses: 0, points: 0, winTimeMs: 0 };
+  return { competitorId, wins: 0, draws: 0, losses: 0, points: 0, winTimeMs: 0 };
 }
 
 // Contest time of a fight: regular time used plus any golden score.
@@ -609,12 +786,18 @@ function contestTimeMs(fight) {
   return regular + (clock.goldenScore ? (clock.elapsedGs || 0) : 0);
 }
 
-// Art. 22.4: wins → sum of fight scores (art. 20: the winner's deciding score, max 10)
-// → direct comparison between two → shortest total time of won contests. A tie left
-// after that needs decision contests (22.4f), which the organiser runs by hand.
+// Art. 22.4: wins → hikiwake count (-7/-9) → sum of fight scores (art. 20: the
+// winner's deciding score, max 10) → direct comparison between two → shortest total
+// time of won contests. A tie left after that needs decision contests (22.4f), which
+// the organiser runs by hand.
 export function calculatePoolStandings(pool, fights) {
   const standings = {};
   for (const id of pool.competitorIds || []) standings[id] = emptyStanding(id);
+
+  for (const f of fights) {
+    if (f.status !== 'ended' || !f.score || f.score.method !== 'hikiwake') continue;
+    for (const id of [f.whiteId, f.blueId]) if (standings[id]) standings[id].draws++;
+  }
 
   const ended = fights.filter(f => f.status === 'ended' && f.score && f.score.winner);
   for (const fight of ended) {
@@ -628,13 +811,15 @@ export function calculatePoolStandings(pool, fights) {
     if (standings[loserId]) standings[loserId].losses++;
   }
 
-  const sorted = Object.values(standings).sort((a, b) => b.wins - a.wins || b.points - a.points);
+  const sorted = Object.values(standings)
+    .sort((a, b) => b.wins - a.wins || b.draws - a.draws || b.points - a.points);
+  const level = (a, b) => a.wins === b.wins && a.draws === b.draws && a.points === b.points;
 
-  // Re-order each group level on wins and points.
+  // Re-order each group level on wins, hikiwake and points.
   const result = [];
   for (let i = 0; i < sorted.length;) {
     let j = i;
-    while (j < sorted.length && sorted[j].wins === sorted[i].wins && sorted[j].points === sorted[i].points) j++;
+    while (j < sorted.length && level(sorted[j], sorted[i])) j++;
     const group = sorted.slice(i, j);
     if (group.length === 2) {
       const [a, b] = group;
@@ -664,7 +849,11 @@ export function standingsPoints(method) {
     case 'waza-ari-awasete-ippon':
     case 'hansoku-make':
     case 'shido-hansoku-make':
+    case 'fusen-gachi':
+    case 'kiken-gachi':
       return 10;
+    case 'hikiwake':
+      return 0;
     case 'wazaari':
     case 'waza-ari':
       return 7;
