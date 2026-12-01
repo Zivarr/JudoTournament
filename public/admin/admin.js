@@ -170,11 +170,29 @@ async function submitPin() {
     return;
   }
 
-  // Normal login for current active tournament
+  // Normal login for current active tournament. The server checks the PIN:
+  // it is never sent to clients, so there is nothing to compare against here.
+  if (!(await verifyPin(val))) {
+    document.getElementById('pinError').style.display = 'block';
+    return;
+  }
   pin = val;
   sessionStorage.setItem('adminPin', pin);
   document.getElementById('pinModal').style.display = 'none';
   initApp();
+}
+
+async function verifyPin(candidate) {
+  try {
+    const res = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: candidate })
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 window.submitPin = submitPin;
 
@@ -187,8 +205,10 @@ function checkPin() {
     document.getElementById('pinModal').style.display = 'none';
     return;
   }
-  if (pin && pin === state.tournament.adminPin) {
-    document.getElementById('pinModal').style.display = 'none';
+  if (pin) {
+    verifyPin(pin).then(ok => {
+      if (ok) document.getElementById('pinModal').style.display = 'none';
+    });
   }
 }
 
@@ -327,7 +347,7 @@ function renderTournamentTab() {
         <div><span class="text-muted">${t('date')}:</span> <strong>${state.tournament.date}</strong></div>
         <div><span class="text-muted">${t('tatamiCount')}:</span> <strong>${state.tournament.tatamiCount}</strong></div>
         <div><span class="text-muted">${t('fightDuration')}:</span> <strong>${state.tournament.fightDurationMs / 60000} min</strong></div>
-        <div><span class="text-muted">${t('adminPin')}:</span> <strong>${state.tournament.adminPin}</strong></div>
+        <div><span class="text-muted">${t('adminPin')}:</span> <strong>${pin}</strong></div>
       </div>
     `;
   } else {
@@ -428,7 +448,7 @@ function renderCategoriesTab() {
             <span>Gevechten: <strong>${catFights.length}</strong></span>
           </div>
           <div style="font-size:0.85rem;color:var(--muted)">
-            ${competitors.map(c => `<span style="display:inline-block;margin:0.15rem;padding:0.15rem 0.45rem;background:var(--bg);border-radius:4px;border:1px solid var(--border)">${esc(c.name)}</span>`).join('')}
+            ${competitors.map(c => competitorChip(cat, c)).join('')}
           </div>
         </div>
       </div>
@@ -638,6 +658,26 @@ window.addCategory = function() {
   });
   document.getElementById('catName').value = '';
   document.getElementById('addCategoryForm').style.display = 'none';
+};
+
+// A competitor in a category card. Once drawn, a competitor can be withdrawn
+// (JBN 4.03 art. 21.4): the draw stays and their remaining contests go to the
+// opponent as fusen-gachi.
+function competitorChip(cat, c) {
+  const chipStyle = 'display:inline-block;margin:0.15rem;padding:0.15rem 0.45rem;background:var(--bg);border-radius:4px;border:1px solid var(--border)';
+  if (cat.status !== 'drawn') return `<span style="${chipStyle}">${esc(c.name)}</span>`;
+  const pool = (state.pools || []).find(p => p.categoryId === cat.id);
+  if (pool && (pool.withdrawnIds || []).includes(c.id)) {
+    return `<span style="${chipStyle};text-decoration:line-through" title="${t('withdrawn')}">${esc(c.name)}</span>`;
+  }
+  return `<span style="${chipStyle}">${esc(c.name)}
+    <button class="btn btn-sm" style="padding:0 0.35rem;margin-left:0.25rem;font-size:0.75rem" title="${t('withdraw')}"
+      onclick="withdrawCompetitor('${cat.id}', '${c.id}')">${t('withdraw')}</button></span>`;
+}
+
+window.withdrawCompetitor = function(categoryId, competitorId) {
+  if (!confirm(t('confirmWithdraw'))) return;
+  ws.send('admin:withdraw_competitor', { pin, categoryId, competitorId });
 };
 
 window.deleteCategory = function(id) {

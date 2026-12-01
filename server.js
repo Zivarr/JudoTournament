@@ -7,11 +7,13 @@ import os from 'os';
 import { load } from './src/server/state.js';
 import apiRouter from './src/server/routes/api.js';
 import { handleConnection } from './src/server/ws/handler.js';
+import { redactSecrets } from './src/server/redact.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export async function startServer(port = process.env.PORT || 3000) {
   const app = express();
+  app.set('json replacer', redactSecrets);
 
   // Serve static files from public/
   app.use(express.static(path.join(__dirname, 'public')));
@@ -88,7 +90,7 @@ export async function startServer(port = process.env.PORT || 3000) {
       console.log(`  Control 1:http://localhost:${port}/control/1`);
       console.log(`  MatCtrl 1:http://localhost:${port}/matcontrol/1`);
       console.log('');
-      resolve();
+      resolve(server);
     });
   });
 }

@@ -20,6 +20,16 @@ router.get('/tournament', (req, res) => {
   res.json(state);
 });
 
+// POST /api/login  (check the admin PIN; clients never see the PIN itself)
+router.post('/login', express.json(), (req, res) => {
+  const state = getState();
+  const { pin } = req.body || {};
+  if (!state.tournament || state.tournament.adminPin !== String(pin)) {
+    return res.status(403).json({ error: 'wrongPin' });
+  }
+  res.json({ ok: true });
+});
+
 // GET /api/tournaments  (list all saved tournaments)
 router.get('/tournaments', (req, res) => {
   res.json(listTournaments());

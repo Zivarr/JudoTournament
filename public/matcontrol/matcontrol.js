@@ -117,18 +117,34 @@ ws.on('fight:osaekomi', (data) => {
 
 ws.on('fight:golden_score', (data) => {
   if (data.fightId !== currentFightId) return;
-  document.getElementById('goldenScoreBanner').classList.add('show');
+  showBannerText(t('goldenScore'));
   if (data.score) {
     updateScore(data.score);
     onClockUpdate(data.score.clock);
   }
 });
 
+// -11/-13: golden score ran its minute without a score; the referee decides.
+ws.on('fight:hantei_required', (data) => {
+  if (data.fightId !== currentFightId) return;
+  clockRunning = false;
+  stopClockLoop();
+  updateClockButton();
+  showBannerText(t('hanteiRequired'));
+});
+
+function showBannerText(text) {
+  const banner = document.getElementById('goldenScoreBanner');
+  banner.textContent = text;
+  banner.classList.add('show');
+}
+
 ws.on('fight:ended', (data) => {
   if (data.fightId !== currentFightId) return;
   clockRunning = false;
   stopClockLoop();
   updateClockButton();
+  if (data.method === 'hikiwake') showBannerText(t('hikiwake'));
   showWinner(data.winner);
   stopOsaekomiDisplay();
   clearPendingFlash();
@@ -168,7 +184,7 @@ function showFight(fight, white, blue, category) {
     if (fight.score.clock) onClockUpdate(fight.score.clock);
     if (fight.score.osaekomi) updateOsaekomi(fight.score.osaekomi);
     if (fight.score.clock && fight.score.clock.goldenScore) {
-      document.getElementById('goldenScoreBanner').classList.add('show');
+      showBannerText(t('goldenScore'));
     }
     if (fight.status === 'ended' && fight.score.winner) {
       showWinner(fight.score.winner);
@@ -230,7 +246,7 @@ function updateScore(score) {
   // where a stale clone clears a pending score the client is already showing.
   if (score.osaekomi && !score.osaekomi.active) updateOsaekomi(score.osaekomi);
   if (score.clock && score.clock.goldenScore) {
-    document.getElementById('goldenScoreBanner').classList.add('show');
+    showBannerText(t('goldenScore'));
   }
 }
 

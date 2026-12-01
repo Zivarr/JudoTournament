@@ -121,10 +121,21 @@ ws.on('fight:ended', (data) => {
   stopClockLoop();
   updateClockButton();
   const clockEl = document.getElementById('fightClock');
-  clockEl.textContent = 'EINDE';
+  clockEl.textContent = data.method === 'hikiwake' ? 'HIKIWAKE' : 'EINDE';
   clockEl.className = 'fi-clock';
   document.getElementById('osaActiveBadge').classList.remove('show');
   updateConfirmButton(null);
+});
+
+// -11/-13: golden score ran its minute without a score; the referee decides.
+ws.on('fight:hantei_required', (data) => {
+  if (data.fightId !== currentFightId) return;
+  clockRunning = false;
+  stopClockLoop();
+  updateClockButton();
+  const clockEl = document.getElementById('fightClock');
+  clockEl.textContent = 'HANTEI';
+  clockEl.className = 'fi-clock golden';
 });
 
 ws.on('fight:golden_score', (data) => {

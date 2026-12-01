@@ -93,6 +93,10 @@ function buildCategorySection(cat, pool, fights, competitors) {
   if (isRR) {
     body.appendChild(buildRoundRobin(pool, fights, competitors));
   } else {
+    if (pool && pool.placings && pool.placings.length) {
+      body.appendChild(el('div', 'section-label', 'Prijzen'));
+      body.appendChild(buildPrizeList(pool.placings, competitors));
+    }
     body.appendChild(buildDoubleElim(fights, competitors));
   }
 
@@ -121,8 +125,9 @@ function buildRoundRobin(pool, fights, competitors) {
     if (!f.whiteId || !f.blueId || f.isBye) continue;
     if (!fightLookup[f.whiteId]) fightLookup[f.whiteId] = {};
     if (!fightLookup[f.blueId])  fightLookup[f.blueId]  = {};
-    fightLookup[f.whiteId][f.blueId] = f;
-    fightLookup[f.blueId][f.whiteId] = f;
+    // A list per pair: a pool of two is a best of three (JBN 4.03 art. 22.2).
+    (fightLookup[f.whiteId][f.blueId] ||= []).push(f);
+    (fightLookup[f.blueId][f.whiteId] ||= []).push(f);
   }
 
   // Build standings lookup for W/V/Pts/Rang columns
@@ -172,19 +177,22 @@ function buildRoundRobin(pool, fights, competitors) {
         td.className = 'self';
         td.textContent = '—';
       } else {
-        const fight = fightLookup[rowComp.id] && fightLookup[rowComp.id][colComp.id];
-        if (!fight || fight.status === 'pending') {
+        const pairFights = ((fightLookup[rowComp.id] || {})[colComp.id] || []).filter(f => f.status === 'ended');
+        if (!pairFights.length) {
           td.className = 'pending-cell';
         } else {
-          const rowIsWhite = fight.whiteId === rowComp.id;
-          const winner = fight.score && fight.score.winner;
-          const rowWon = winner && ((rowIsWhite && winner === 'white') || (!rowIsWhite && winner === 'blue'));
-          td.className = rowWon ? 'win' : 'loss';
-          const resultSpan = `<span class="result">${rowWon ? 'W' : 'V'}</span>`;
-          const methodSpan = fight.score && fight.score.method
-            ? `<span class="method-abbr">${methodAbbr(fight.score.method)}</span>`
-            : '';
-          td.innerHTML = resultSpan + methodSpan;
+          let won = 0, lost = 0;
+          td.innerHTML = pairFights.map(fight => {
+            const winner = fight.score && fight.score.winner;
+            const rowWon = winner && (fight.whiteId === rowComp.id ? winner === 'white' : winner === 'blue');
+            const label = !winner ? 'HW' : rowWon ? 'W' : 'V';
+            if (winner) rowWon ? won++ : lost++;
+            const methodSpan = winner && fight.score.method
+              ? `<span class="method-abbr">${methodAbbr(fight.score.method)}</span>`
+              : '';
+            return `<span class="result">${label}</span>${methodSpan}`;
+          }).join(' ');
+          td.className = won > lost ? 'win' : lost > won ? 'loss' : 'draw';
         }
       }
       tr.appendChild(td);
@@ -213,7 +221,7 @@ function buildRoundRobin(pool, fights, competitors) {
   // Eindstand (only when fights have been recorded)
   if (standings.length > 0) {
     frag.appendChild(el('div', 'section-label', 'Eindstand'));
-    frag.appendChild(buildStandingsTable(standings, competitors));
+    frag.appendChild(buildStandingsTable(standings, competitors, pool.placings || []));
   }
 
   return frag;
@@ -329,7 +337,38 @@ function buildScheduleTable(fights, comps) {
   return wrap;
 }
 
-function buildStandingsTable(standings, competitors) {
+// Medal colour for a placing that carries a prize (JBN 4.03 art. 24).
+function prizeClass(placing) {
+  if (!placing || !placing.prize) return '';
+  return placing.place === 1 ? 'rank-gold' : placing.place === 2 ? 'rank-silver' : placing.place === 3 ? 'rank-bronze' : '';
+}
+
+function prizeLabel(placing) {
+  return placing && placing.prize ? `${placing.place}e prijs` : '—';
+}
+
+// Prize list for an elimination bracket: 1st, 2nd and two shared 3rd places.
+function buildPrizeList(placings, competitors) {
+  const table = document.createElement('table');
+  table.className = 'standings-table';
+  table.innerHTML = `<thead><tr><th class="rank">#</th><th>Naam</th><th>Club</th><th>Prijs</th></tr></thead>`;
+  const tbody = document.createElement('tbody');
+  for (const p of [...placings].sort((a, b) => a.place - b.place)) {
+    const comp = competitors.find(c => c.id === p.competitorId);
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td class="rank ${prizeClass(p)}">${p.place}</td>
+      <td>${esc(comp ? comp.name : '?')}</td>
+      <td style="color:var(--muted)">${esc(comp ? comp.club || '' : '')}</td>
+      <td>${prizeLabel(p)}</td>`;
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  return table;
+}
+
+function buildStandingsTable(standings, competitors, placings = []) {
+  const showDraws = standings.some(s => s.draws > 0);
   const table = document.createElement('table');
   table.className = 'standings-table';
   table.innerHTML = `<thead><tr>
@@ -337,21 +376,25 @@ function buildStandingsTable(standings, competitors) {
     <th>Naam</th>
     <th>Club</th>
     <th title="Gewonnen">W</th>
+    ${showDraws ? '<th title="Hikiwake">HW</th>' : ''}
     <th title="Verloren">V</th>
     <th>Punten</th>
+    <th>Prijs</th>
   </tr></thead>`;
   const tbody = document.createElement('tbody');
   standings.forEach((s, i) => {
     const comp = competitors.find(c => c.id === s.competitorId);
-    const rankClass = i === 0 ? 'rank-gold' : i === 1 ? 'rank-silver' : i === 2 ? 'rank-bronze' : '';
+    const placing = placings.find(p => p.competitorId === s.competitorId);
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td class="rank ${rankClass}">${i + 1}</td>
+      <td class="rank ${prizeClass(placing)}">${i + 1}</td>
       <td>${esc(comp ? comp.name : '?')}</td>
       <td style="color:var(--muted)">${esc(comp ? comp.club || '' : '')}</td>
       <td>${s.wins}</td>
+      ${showDraws ? `<td>${s.draws || 0}</td>` : ''}
       <td>${s.losses}</td>
       <td class="pts">${s.points}</td>
+      <td>${placings.length ? prizeLabel(placing) : ''}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -437,7 +480,7 @@ function buildBracketColumns(fights, competitors, fightNums = new Map()) {
 
     const header = document.createElement('div');
     header.className = 'bracket-col-header';
-    header.textContent = roundLabel(round, roundIdx, rounds.length);
+    header.textContent = roundLabel(round, roundIdx, rounds.length, roundFights[0] && roundFights[0].bracketType);
     col.appendChild(header);
 
     // Spacers: R1 = 0 spacers between cards, R2 = 1, R3 = 3, etc.
@@ -531,7 +574,9 @@ function makeSpacers(count) {
   return frag;
 }
 
-function roundLabel(round, idx, total) {
+// The loser bracket's last round holds the two bronze contests (JBN 4.03 art. 23).
+function roundLabel(round, idx, total, bracketType) {
+  if (bracketType === 'loser' && idx === total - 1) return 'Brons';
   if (total === 1) return 'Ronde 1';
   if (idx === total - 1) return 'Finale';
   return `Ronde ${idx + 1}`;
@@ -549,6 +594,9 @@ function methodAbbr(method) {
     case 'hansoku-make':            return 'HM';
     case 'shido-hansoku-make':      return 'S';
     case 'referee-decision':        return 'B';
+    case 'hikiwake':                return 'HW';
+    case 'fusen-gachi':             return 'FG';
+    case 'kiken-gachi':             return 'KG';
     case 'bye':                     return '—';
     default:                        return method;
   }
