@@ -1,12 +1,13 @@
 import { v4 as uuidv4 } from 'uuid';
 import { getState, setState, save, startClock, stopClock, startOsaekomi, stopOsaekomi } from '../state.js';
 import * as engine from '../engine.js';
+import { toWire } from '../redact.js';
 import { register, unregister, updateConnection, broadcastAll, broadcastToTatami, broadcast } from './broadcast.js';
 
 function safeSend(ws, obj) {
   try {
     if (ws.readyState === 1) {
-      ws.send(JSON.stringify(obj));
+      ws.send(toWire(obj));
     }
   } catch (e) { /* ignore */ }
 }

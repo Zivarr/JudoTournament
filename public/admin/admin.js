@@ -170,11 +170,29 @@ async function submitPin() {
     return;
   }
 
-  // Normal login for current active tournament
+  // Normal login for current active tournament. The server checks the PIN:
+  // it is never sent to clients, so there is nothing to compare against here.
+  if (!(await verifyPin(val))) {
+    document.getElementById('pinError').style.display = 'block';
+    return;
+  }
   pin = val;
   sessionStorage.setItem('adminPin', pin);
   document.getElementById('pinModal').style.display = 'none';
   initApp();
+}
+
+async function verifyPin(candidate) {
+  try {
+    const res = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: candidate })
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 window.submitPin = submitPin;
 
@@ -187,8 +205,10 @@ function checkPin() {
     document.getElementById('pinModal').style.display = 'none';
     return;
   }
-  if (pin && pin === state.tournament.adminPin) {
-    document.getElementById('pinModal').style.display = 'none';
+  if (pin) {
+    verifyPin(pin).then(ok => {
+      if (ok) document.getElementById('pinModal').style.display = 'none';
+    });
   }
 }
 
@@ -327,7 +347,7 @@ function renderTournamentTab() {
         <div><span class="text-muted">${t('date')}:</span> <strong>${state.tournament.date}</strong></div>
         <div><span class="text-muted">${t('tatamiCount')}:</span> <strong>${state.tournament.tatamiCount}</strong></div>
         <div><span class="text-muted">${t('fightDuration')}:</span> <strong>${state.tournament.fightDurationMs / 60000} min</strong></div>
-        <div><span class="text-muted">${t('adminPin')}:</span> <strong>${state.tournament.adminPin}</strong></div>
+        <div><span class="text-muted">${t('adminPin')}:</span> <strong>${pin}</strong></div>
       </div>
     `;
   } else {

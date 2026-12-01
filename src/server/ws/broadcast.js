@@ -1,4 +1,5 @@
 import { v4 as uuidv4 } from 'uuid';
+import { toWire } from '../redact.js';
 
 // Map<connectionId, { ws, role, tatami }>
 export const connections = new Map();
@@ -28,7 +29,7 @@ export function updateConnection(ws, role, tatami) {
 }
 
 export function broadcast(event, data, filter) {
-  const msg = JSON.stringify({ type: event, ...data });
+  const msg = toWire({ type: event, ...data });
   for (const [, conn] of connections) {
     if (conn.ws.readyState !== 1) continue; // 1 = OPEN
     if (filter) {
@@ -44,7 +45,7 @@ export function broadcast(event, data, filter) {
 }
 
 export function broadcastToTatami(n, event, data) {
-  const msg = JSON.stringify({ type: event, ...data });
+  const msg = toWire({ type: event, ...data });
   for (const [, conn] of connections) {
     if (conn.ws.readyState !== 1) continue;
     const tatamiMatch = conn.tatami === n || conn.tatami === String(n) || conn.tatami === Number(n);
